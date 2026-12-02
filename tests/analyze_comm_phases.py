@@ -17,10 +17,12 @@ Outputs (always a NEW folder, nothing is overwritten):
       flights.csv     one row per armed segment found in the tlogs
       roundtrip.csv   RoboCommand RunStart -> drone ACK, restart request -> drone ACK
       summary.md      per-phase tables + limitations
+      onboard_vs_ground_<ulg>.csv/.png   with --onboard: each received position vs the onboard estimate
 
 Usage (Windows; pymavlink is installed for 3.10):
   py -3.10 tests/analyze_comm_phases.py
   py -3.10 tests/analyze_comm_phases.py --tlog-dir "D:/other/tlogs" --max-tlog-mb 1000
+  py -3.10 tests/analyze_comm_phases.py --onboard "<flight>.ulg" "<same flight>.tlog"
 """
 
 import argparse
@@ -1053,9 +1055,214 @@ def chart_laptop_flights(out_dir, flights, sessions, rtt):
     return ["laptop_flights_overview.png"]
 
 
+# ── onboard PX4 log (.ulg) vs ground tlog ────────────────────────────────────
+
+ULOG_BASIC = {"int8_t": "b", "uint8_t": "B", "int16_t": "h", "uint16_t": "H", "int32_t": "i",
+              "uint32_t": "I", "int64_t": "q", "uint64_t": "Q", "float": "f", "double": "d",
+              "bool": "?", "char": "c"}
+ONBOARD_DATA = []   # raw arrays kept for the charts, one dict per --onboard pair
+
+
+def read_ulog(path, want):
+    """Minimal ULog reader (no pyulog needed): returns {topic: [dict, ...]} for instance 0 of each wanted topic."""
+    import struct
+    data = Path(path).read_bytes()
+    if data[:7] != b"ULog\x01\x12\x35":
+        raise ValueError(f"{path} is not a ULog file")
+    pos, formats, subs, rows = 16, {}, {}, defaultdict(list)
+
+    def decode(name, buf, off):
+        d = {}
+        for f in formats[name]:
+            typ, fname = f.rsplit(" ", 1)
+            n = 1
+            if "[" in typ:
+                typ, n = typ[:-1].split("[")
+                n = int(n)
+            if typ in ULOG_BASIC:
+                vals = struct.unpack_from("<%d%s" % (n, ULOG_BASIC[typ]), buf, off)
+                off += struct.calcsize("<" + ULOG_BASIC[typ]) * n
+                d[fname] = vals[0] if n == 1 else vals
+            else:                      # nested type: skip over it
+                for _ in range(n):
+                    _, off = decode(typ, buf, off)
+        return d, off
+
+    while pos + 3 <= len(data):
+        size, mt = struct.unpack_from("<HB", data, pos)
+        body = data[pos + 3: pos + 3 + size]
+        pos += 3 + size
+        if len(body) < size:
+            break
+        c = chr(mt)
+        if c == "F":
+            name, flds = body.decode("ascii", "replace").split(":", 1)
+            fl = [x for x in flds.split(";") if x]
+            while fl and " _padding" in fl[-1]:        # trailing padding is not stored in data messages
+                fl.pop()
+            formats[name] = fl
+        elif c == "A":
+            multi, mid = struct.unpack_from("<BH", body)
+            subs[mid] = (body[3:].decode("ascii", "replace"), multi)
+        elif c == "D":
+            mid = struct.unpack_from("<H", body)[0]
+            name, multi = subs.get(mid, (None, None))
+            if name in want and multi == 0:
+                try:
+                    rows[name].append(decode(name, body, 2)[0])
+                except struct.error:
+                    pass
+    return rows
+
+
+def analyze_onboard(ulg, tlog, write_csv):
+    """Match every GLOBAL_POSITION_INT the ground received (tlog) to the drone's own position estimate
+    in the onboard log, using time_boot_ms (same clock as ULog timestamps)."""
+    import bisect
+    import math
+    from pymavlink import mavutil
+    md = [f"\n## Onboard log vs ground tlog: `{ulg.name}` vs `{tlog.name}`\n"]
+    rows = read_ulog(ulg, {"vehicle_global_position", "vehicle_gps_position", "vehicle_status"})
+    gp, vs = rows.get("vehicle_global_position", []), rows.get("vehicle_status", [])
+    armed = [d["timestamp"] / 1e6 for d in vs if d.get("arming_state") == 2]
+    if not gp or not armed:
+        md.append("Onboard log has no position estimate or never armed; skipped.\n")
+        return md
+    arm = armed[0]
+    disarm = next((d["timestamp"] / 1e6 for d in vs if d["timestamp"] / 1e6 > arm and d.get("arming_state") != 2),
+                  vs[-1]["timestamp"] / 1e6)
+    g_t = [d["timestamp"] / 1e6 for d in gp]
+    gps = [d for d in rows.get("vehicle_gps_position", []) if d.get("time_utc_usec", 0) > 1e15]
+    utc_off = statistics.median(d["time_utc_usec"] / 1e6 - d["timestamp"] / 1e6 for d in gps) if gps else None
+
+    m = mavutil.mavlink_connection(str(tlog), dialect="common")
+    recv, seen = [], set()
+    while True:
+        msg = m.recv_match(type="GLOBAL_POSITION_INT", blocking=False)
+        if msg is None:
+            break
+        if msg.get_srcSystem() != 1 or msg.get_srcComponent() != 1:
+            continue
+        tb = msg.time_boot_ms / 1000.0
+        if arm <= tb <= disarm and msg.time_boot_ms not in seen:     # drop duplicates of the same send
+            seen.add(msg.time_boot_ms)
+            recv.append((msg._timestamp, tb, msg))
+    if not recv:
+        md.append("No GLOBAL_POSITION_INT from the drone inside the onboard armed window; "
+                  "check that the tlog and .ulg are from the same flight.\n")
+        return md
+
+    pts = []
+    for arr, tb, msg in recv:
+        i = bisect.bisect_left(g_t, tb)
+        j = min((k for k in (i - 1, i) if 0 <= k < len(g_t)), key=lambda k: abs(g_t[k] - tb))
+        ob, lat, lon = gp[j], msg.lat / 1e7, msg.lon / 1e7
+        h = math.hypot((lat - ob["lat"]) * 111320.0, (lon - ob["lon"]) * 111320.0 * math.cos(math.radians(lat)))
+        pts.append({"arrival_utc": utc(arr), "flight_time_s": r(tb - arm), "onboard_sample_offset_ms": r((g_t[j] - tb) * 1000, 1),
+                    "horiz_diff_m": r(h, 4), "alt_diff_m": r(msg.alt / 1000.0 - ob["alt"], 4),
+                    "send_gap_s": None, "latency_s": None, "_arr": arr, "_tb": tb})
+    for a_, b_ in zip(pts, pts[1:]):
+        b_["send_gap_s"] = r(b_["_tb"] - a_["_tb"])
+    off_h = None
+    if utc_off is not None:
+        raw = [p["_arr"] - (p["_tb"] + utc_off) for p in pts]
+        off_h = round(statistics.median(raw) / 3600.0)          # onboard GPS UTC was off by whole hours
+        for p, x in zip(pts, raw):
+            p["latency_s"] = r(x - off_h * 3600)
+    write_csv(f"onboard_vs_ground_{ulg.stem}.csv", pts)
+
+    dur = disarm - arm
+    sgap = sorted(p["send_gap_s"] for p in pts if p["send_gap_s"] is not None)
+    med_gap = statistics.median(sgap) if sgap else None
+    missing = sum(max(0, round(g / med_gap) - 1) for g in sgap) if med_gap else None
+    hd = sorted(p["horiz_diff_m"] for p in pts)
+    ad = sorted(abs(p["alt_diff_m"]) for p in pts)
+    lat_v = sorted(p["latency_s"] for p in pts if p["latency_s"] is not None)
+    so = [abs(p["onboard_sample_offset_ms"]) for p in pts]
+    metrics = [
+        ("Armed time (onboard) s", r(dur, 1)),
+        ("Onboard position estimates logged in that time", sum(1 for t in g_t if arm <= t <= disarm)),
+        ("Positions received at ground", len(pts)),
+        ("Received rate Hz", r(len(pts) / dur, 2)),
+        ("Send interval median / p95 / max s (onboard clock)",
+         f"{r(med_gap, 2)} / {r(pct(sgap, 95), 2)} / {r(sgap[-1], 2)}" if sgap else None),
+        ("Updates missing (gaps longer than the median interval)", missing),
+        ("Delivery % of updates sent", r(100.0 * len(pts) / (len(pts) + missing), 1) if missing is not None else None),
+        ("Horizontal diff median / p95 / max m", f"{r(statistics.median(hd), 3)} / {r(pct(hd, 95), 3)} / {r(hd[-1], 3)}"),
+        ("Altitude diff median / max m", f"{r(statistics.median(ad), 3)} / {r(ad[-1], 3)}"),
+        ("Nearest onboard sample within (median / max ms)", f"{r(statistics.median(so), 0)} / {r(max(so), 0)}"),
+        ("Latency min / median / p95 / max s",
+         f"{r(lat_v[0])} / {r(statistics.median(lat_v))} / {r(pct(lat_v, 95))} / {r(lat_v[-1])}" if lat_v else None),
+        ("Whole-hour offset removed from onboard GPS time", f"{off_h} h" if off_h is not None else "no GPS time"),
+    ]
+    md.append(md_table(["Metric", "Value"], metrics))
+    md.append("\nNotes: positions are matched on `time_boot_ms`, the same clock as the onboard log, so each received "
+              "message is compared with the drone's own estimate at that moment. The onboard log stores the estimate only "
+              "at about 5 Hz, so the nearest sample can be up to ~100 ms away and the differences above are an upper bound. "
+              "Latency is ground arrival time minus onboard GPS time after removing a whole-hour clock offset; it assumes "
+              "the ground clock was accurate. Over ELRS the drone sends position about once per second on purpose, so the "
+              "delivery figure counts missing updates against that rate, not against the 5 Hz onboard log.\n")
+    ONBOARD_DATA.append({"name": ulg.stem, "tlog": tlog.name, "pts": pts, "dur": dur, "med_gap": med_gap,
+                         "missing": missing})
+    return md
+
+
+def chart_onboard(out_dir, k):
+    import numpy as np
+    plt = _plt()
+    pts = k["pts"]
+    t = [p["flight_time_s"] for p in pts]
+    fig, axs = plt.subplots(2, 2, figsize=(12, 7.5))
+
+    a = axs[0, 0]
+    lat = [(x, p["latency_s"]) for x, p in zip(t, pts) if p["latency_s"] is not None]
+    if lat:
+        xs, vs_ = zip(*lat)
+        a.plot(xs, vs_, marker="o", markersize=3, linewidth=0.8, color=SERIES[0])
+        med = statistics.median(vs_)
+        a.axhline(med, color=INK, linewidth=1, linestyle="--")
+        a.text(max(xs), med, f" median {med:.2f} s", va="bottom", ha="right", fontsize=8.5, color=INK2)
+        a.set_ylim(bottom=0)
+    else:
+        a.text(0.5, 0.5, "no GPS time in onboard log", transform=a.transAxes, ha="center", color=MUTED)
+    _style(a, "Latency, drone → ground", "seconds", "time since arming (s)")
+
+    b = axs[0, 1]
+    b.plot(t, [p["horiz_diff_m"] for p in pts], marker="o", markersize=3, linewidth=0.8, color=SERIES[0], label="horizontal")
+    b.plot(t, [abs(p["alt_diff_m"]) for p in pts], marker="o", markersize=3, linewidth=0.8, color=SERIES[1], label="altitude")
+    b.set_ylim(bottom=0)
+    b.legend(loc="upper left")
+    _style(b, "Received position vs onboard estimate", "difference (m)", "time since arming (s)")
+
+    c = axs[1, 0]
+    if lat:
+        c.hist(vs_, bins=np.arange(0, max(vs_) + 0.05, 0.05), color=SERIES[0], edgecolor=SURFACE)
+    _style(c, "Latency distribution", "messages", "seconds")
+
+    d = axs[1, 1]
+    g = [p["send_gap_s"] for p in pts if p["send_gap_s"] is not None]
+    if g:
+        d.hist(g, bins=np.arange(0, max(g) + 0.1, 0.1), color=SERIES[2], edgecolor=SURFACE)
+        if k["med_gap"]:
+            d.axvline(k["med_gap"], color=INK, linewidth=1, linestyle="--")
+            d.text(k["med_gap"], d.get_ylim()[1] * 0.95, f" median {k['med_gap']:.2f} s", fontsize=8.5, color=INK2, va="top")
+    _style(d, "Time between position updates (onboard send time)", "messages", "seconds")
+
+    fig.suptitle(f"Onboard log vs ground: {k['name']} vs {k['tlog']}", x=0.01, ha="left",
+                 fontweight="semibold", color=INK)
+    fig.text(0.01, 0.935, f"{len(pts)} positions received in {k['dur']:.0f} s armed; "
+             f"{k['missing']} updates missing", fontsize=9, color=INK2)
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    name = f"onboard_vs_ground_{k['name']}.png"
+    fig.savefig(out_dir / name)
+    plt.close(fig)
+    return [name]
+
+
 def make_charts(out_dir, sessions, flights, rtt):
     made = []
     for name, fn in [("laptop flights", lambda: chart_laptop_flights(out_dir, flights, sessions, rtt))] + \
+            [(f"onboard {k['name']}", (lambda k=k: chart_onboard(out_dir, k))) for k in ONBOARD_DATA] + \
             [(f"competition {k['name']}", (lambda k=k: chart_competition(out_dir, k) + chart_timeline(out_dir, k)
                                             + chart_intervals(out_dir, k, sessions, flights))) for k in PKG_DATA]:
         try:
@@ -1115,6 +1322,8 @@ def main():
     ap.add_argument("--out", type=Path, default=REPO / "tests" / "elrs_testing" / "analysis")
     ap.add_argument("--package", type=Path, action="append",
                     help="competition log package folder (router_wsl*.csv, ocs_*.log, ground.log, qgc_tlogs/); repeatable")
+    ap.add_argument("--onboard", type=Path, nargs=2, action="append", metavar=("ULG", "TLOG"),
+                    help="onboard PX4 log and the ground tlog of the same flight; compares positions, gaps, latency; repeatable")
     a = ap.parse_args()
 
     out_dir = a.out / ("comm_phases_" + dt.datetime.now().strftime("%Y%m%d_%H%M%S"))
@@ -1325,6 +1534,13 @@ def main():
 - tlogs exist only while QGC was running; tlogs larger than --max-tlog-mb were skipped: """ + (", ".join(skipped) or "none") + "\n")
     for pkg in a.package or []:
         md.extend(analyze_package(pkg, out_dir, write_csv))
+    for ulg, tl in a.onboard or []:
+        try:
+            md.extend(analyze_onboard(ulg, tl, write_csv))
+        except Exception as e:      # must not lose the tables/CSVs already computed
+            import traceback
+            traceback.print_exc()
+            md.append(f"\n## Onboard log vs ground tlog: `{ulg.name}`\n\nFailed: {e}\n")
     charts = make_charts(out_dir, sessions, flights, rtt)
     if charts:
         md.insert(1, "Charts: " + ", ".join(f"[{c}]({c})" for c in charts) + "\n")
