@@ -24,7 +24,8 @@ For every test it reports
     update frequency - achieved ground update rate vs. publish rate, update gaps
     stability        - latency jitter and drift, outages, loss streaks, link health
 
-Results go to <out>/: summary_metrics.csv, per_message.csv, report.md and PNG charts.
+Results go to <out>/: summary_metrics.csv, per_message.csv, report.md and PNG charts,
+plus report_figures/1_..6_*.png (the six overview panels as separate 300 dpi figures).
 <out> defaults to a new <root>/results/run_<timestamp>_<tests>/ folder per run;
 an --out folder that already exists gets a _1, _2, ... suffix instead of being
 overwritten.
@@ -99,9 +100,11 @@ def configs_from_notes(notes: dict) -> dict:
     configs, publish_hz, copies, windows_decode, stream_hz = {}, None, 1, False, {}
     for name in sorted(notes, key=test_number):
         text = notes[name].lower()
-        m = re.search(r"publish\w*\s+(?:\w+\s+)?at\s+([\d.]+)\s*hz", text)
+        m = re.search(r"(?:publish\w*|bridge)\s+(?:\w+\s+)?at\s+([\d.]+)\s*hz", text)
         if m:
             publish_hz = float(m.group(1))
+        m = re.search(r"([\d.]+)\s*mw\b", text)        # transmit power, only when the note states it
+        tx_mw = float(m.group(1)) if m else None
         m = re.search(r"(\d+)\s*(?:times|copies)", text)
         if m:
             copies = int(m.group(1))
@@ -119,6 +122,7 @@ def configs_from_notes(notes: dict) -> dict:
         configs[name] = {
             "notes": notes[name],
             "notes_publish_hz": publish_hz,
+            "notes_tx_mw": tx_mw,
             "notes_copies": copies,
             "dedup": "duplicate" in text,
             "windows_decode": windows_decode,
@@ -419,6 +423,7 @@ def evaluate_test(name: str, logs: dict, cfg: dict):
     s = {
         "test": name, "notes": cfg.get("notes", ""),
         "publish_hz": publish_hz, "nominal_hz": cfg.get("notes_publish_hz") or round(publish_hz, 2),
+        "tx_power_mw": cfg.get("notes_tx_mw"),
         "copies": copies,
         "copy_gap_s": copy_gap if copies > 1 else np.nan,
         "duration_s": t1 - t0,
@@ -569,7 +574,9 @@ def style(ax, title=None, ylabel=None, xlabel=None, grid="y"):
 
 def test_label(row) -> str:
     label = f"T{test_number(row['test'])}\n{row['nominal_hz']:g} Hz"
-    return label + (f" ×{int(row['copies'])}" if row["copies"] > 1 else "")
+    label += f" ×{int(row['copies'])}" if row["copies"] > 1 else ""
+    mw = row.get("tx_power_mw")
+    return label + (f"\n{mw:g} mW" if mw is not None and np.isfinite(mw) else "")
 
 
 def bar_labels(ax, x, values, fmt, color=INK2, pad=1.0):
@@ -578,21 +585,27 @@ def bar_labels(ax, x, values, fmt, color=INK2, pad=1.0):
             ax.text(xi, v + pad, fmt.format(v), ha="center", va="bottom", fontsize=8, color=color)
 
 
-def plot_overview(summary, msgs, notes_lines, out):
-    labels = [test_label(r) for _, r in summary.iterrows()]
-    x = np.arange(len(summary))
-    fig, axes = plt.subplots(2, 3, figsize=(16, 9.5))
-    w = 0.38
+def _legend(ax, single, loc):
+    """Grid: legend inside (as before). Single report figure: legend below the axes, clear of the data."""
+    if single:
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=2)
+    else:
+        ax.legend(loc=loc)
 
-    ax = axes[0, 0]
+
+def panel_delivery(ax, summary, msgs, x, single=False):
+    w = 0.38
     ax.bar(x - w / 2, summary.e2e_delivery_pct, w, color=SERIES[0], label="Detections delivered (end-to-end)")
     ax.bar(x + w / 2, summary.radio_frame_delivery_pct, w, color=SERIES[1], label="Radio frames received")
     bar_labels(ax, x - w / 2, summary.e2e_delivery_pct, "{:.0f}%")
+    if single:
+        bar_labels(ax, x + w / 2, summary.radio_frame_delivery_pct, "{:.0f}%")
     ax.set_ylim(0, 115)
     style(ax, "Delivery rate", "% of published / sent")
-    ax.legend(loc="upper left", ncol=1)
+    _legend(ax, single, "upper left")
 
-    ax = axes[0, 1]
+
+def panel_latency(ax, summary, msgs, x, single=False):
     data = [msgs.loc[msgs.test == t, "lat_e2e_s"].dropna().to_numpy() for t in summary.test]
     bp = ax.boxplot(data, positions=x, widths=0.5, patch_artist=True, showfliers=True,
                     medianprops={"color": INK, "linewidth": 1.5},
@@ -606,7 +619,8 @@ def plot_overview(summary, msgs, notes_lines, out):
             ax.text(xi, np.max(d) + 0.08, f"{np.median(d):.2f}s", ha="center", va="bottom", fontsize=8, color=INK2)
     style(ax, "End-to-end latency (publish → ground output)", "seconds")
 
-    ax = axes[0, 2]
+
+def panel_update_freq(ax, summary, msgs, x, single=False):
     ax.bar(x, summary.achieved_update_hz, 0.55, color=SERIES[0], label="Achieved at ground")
     ax.plot(x, summary.publish_hz, linestyle="none", marker="_", markersize=30, markeredgewidth=2,
             color=INK, label="Published rate")
@@ -614,18 +628,21 @@ def plot_overview(summary, msgs, notes_lines, out):
         ax.text(xi, v / 2, f"{r:.0f}%", ha="center", va="center", fontsize=8, color="white", fontweight="semibold")
     ax.set_ylim(0, summary.publish_hz.max() * 1.25)
     style(ax, "Update frequency", "updates per second (Hz)")
-    ax.legend(loc="upper right")
+    _legend(ax, single, "upper right")
 
-    ax = axes[1, 0]
+
+def panel_outage(ax, summary, msgs, x, single=False):
     ax.bar(x, summary.max_update_gap_s, 0.55, color=SERIES[0], label="Longest gap between updates")
     ax.plot(x, 1 / summary.publish_hz, linestyle="none", marker="_", markersize=30, markeredgewidth=2,
             color=INK, label="Publish period")
-    bar_labels(ax, x, summary.max_update_gap_s, "{:.1f}s", pad=0.3)
-    ax.set_ylim(0, summary.max_update_gap_s.max() * 1.2)
+    top = summary.max_update_gap_s.max()
+    bar_labels(ax, x, summary.max_update_gap_s, "{:.1f}s", pad=top * 0.02)
+    ax.set_ylim(0, top * 1.2)
     style(ax, "Worst outage", "seconds")
-    ax.legend(loc="upper right")
+    _legend(ax, single, "upper right")
 
-    ax = axes[1, 1]
+
+def panel_accuracy(ax, summary, msgs, x, single=False):
     ax.bar(x, summary.all_fields_match_pct, 0.55, color=SERIES[0])
     for xi, v, e in zip(x, summary.all_fields_match_pct, summary.pos_err_max_m):
         if np.isfinite(v):
@@ -633,7 +650,9 @@ def plot_overview(summary, msgs, notes_lines, out):
     ax.set_ylim(0, 125)
     style(ax, "Data accuracy (all fields correct)", "% of received detections")
 
-    ax = axes[1, 2]
+
+def panel_link_health(ax, summary, msgs, x, single=False):
+    w = 0.38
     corrupt = summary.get("corrupt_frame_pct", pd.Series(np.nan, index=summary.index))
     fcloss = summary.get("fc_telemetry_loss_pct", pd.Series(np.nan, index=summary.index))
     ax.bar(x - w / 2, corrupt, w, color=SERIES[0], label="Corrupt / unparsed frames")
@@ -643,10 +662,29 @@ def plot_overview(summary, msgs, notes_lines, out):
         if not np.isfinite(c):
             ax.text(xi, top * 0.04, "raw log\nn/a", ha="center", va="bottom", fontsize=8, color=MUTED)
     ax.set_ylim(0, top * 1.35)
+    if single:
+        bar_labels(ax, x - w / 2, corrupt, "{:.1f}%", pad=top * 0.02)
+        bar_labels(ax, x + w / 2, fcloss, "{:.0f}%", pad=top * 0.02)
     style(ax, "Link health (whole MAVLink stream)", "% of frames")
-    ax.legend(loc="upper left")
+    _legend(ax, single, "upper left")
 
-    for ax in axes.flat:
+
+OVERVIEW_PANELS = [  # (report file name, panel)
+    ("1_delivery_rate.png", panel_delivery),
+    ("2_latency.png", panel_latency),
+    ("3_update_frequency.png", panel_update_freq),
+    ("4_worst_outage.png", panel_outage),
+    ("5_data_accuracy.png", panel_accuracy),
+    ("6_link_health.png", panel_link_health),
+]
+
+
+def plot_overview(summary, msgs, notes_lines, out):
+    labels = [test_label(r) for _, r in summary.iterrows()]
+    x = np.arange(len(summary))
+    fig, axes = plt.subplots(2, 3, figsize=(16, 9.5))
+    for ax, (_, panel) in zip(axes.flat, OVERVIEW_PANELS):
+        panel(ax, summary, msgs, x)
         ax.set_xticks(x, labels)
     fig.suptitle("ELRS beacon relay — test comparison", x=0.01, ha="left", fontsize=15,
                  fontweight="semibold", color=INK)
@@ -654,6 +692,21 @@ def plot_overview(summary, msgs, notes_lines, out):
     fig.tight_layout(rect=(0, 0.02 + 0.016 * len(notes_lines), 1, 0.96))
     fig.savefig(out / "overview.png")
     plt.close(fig)
+
+
+def plot_overview_panels(summary, msgs, out):
+    """The six overview panels as separate figures for a report: <out>/report_figures/."""
+    labels = [test_label(r) for _, r in summary.iterrows()]
+    x = np.arange(len(summary))
+    folder = out / "report_figures"
+    folder.mkdir(exist_ok=True)
+    for fname, panel in OVERVIEW_PANELS:
+        fig, ax = plt.subplots(figsize=(6.5, 4.5))
+        panel(ax, summary, msgs, x, single=True)
+        ax.set_xticks(x, labels)
+        fig.tight_layout()
+        fig.savefig(folder / fname, dpi=300)
+        plt.close(fig)
 
 
 STATUS_STYLE = [  # (status, colour, legend label)
@@ -1017,6 +1070,7 @@ def main():
     setup_style()
     notes_lines = [f"T{test_number(t)}: {notes[t]}" for t in summary.test if t in notes]
     plot_overview(summary, msgs, notes_lines, out)
+    plot_overview_panels(summary, msgs, out)
     plot_delivery_timeline(summary, msgs, out)
     plot_latency_timeseries(summary, msgs, out)
     plot_latency_hops(summary, msgs, out)
