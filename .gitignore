@@ -10,3 +10,7 @@ __pycache__/
 !voxl/YOLOv11n_pose_diamond_beacon_saved_model/YOLOv11n_pose_diamond_beacon_float16.tflite
 voxl/*.onnx
 calibration_image_sample_data_*.npy
+
+# ELRS test input data copies (large); keep only the summary
+tests/elrs_testing/data/*
+!tests/elrs_testing/data/DATA_SUMMARY.md
