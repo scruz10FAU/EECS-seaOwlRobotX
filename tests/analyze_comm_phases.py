@@ -252,6 +252,28 @@ O = {
 }
 
 
+NO_INPUT_HZ = 0.1     # OCS UAV-status input below this during a heartbeat gap = no UAV data to report (normal ~2.3 Hz)
+
+
+def live_gap_stats(hb_t, hb_seq, stale_t, ros_t):
+    """OCS heartbeat gaps that count against the OCS. Skipped: gaps containing a "STALE telemetry ...
+    heartbeat suppressed" line (no UAV data to report), gaps across an OCS restart (seq goes back down),
+    and gaps > 2 s in which the OCS itself received almost no UAV status input (UAV silent upstream;
+    the OCS does not always log STALE for this)."""
+    hs, ss, rs = sorted(zip(hb_t, hb_seq)), sorted(stale_t), sorted(ros_t)
+
+    def no_input(a, b):
+        n = bisect.bisect_left(rs, b) - bisect.bisect_right(rs, a)
+        return b - a > 2 and n / (b - a) < NO_INPUT_HZ
+    live = sorted(b - a for (a, sa), (b, sb) in zip(hs, hs[1:])
+                  if b - a <= RUN_SPLIT_S and sb > sa and bisect.bisect_right(ss, a) == bisect.bisect_left(ss, b)
+                  and not no_input(a, b))
+    if not live:
+        return {"o_hb_live_gap_p95_s": None, "o_hb_live_gap_max_s": None, "o_hb_live_gaps_over_2s": None}
+    return {"o_hb_live_gap_p95_s": round(pct(live, 95), 3), "o_hb_live_gap_max_s": round(live[-1], 3),
+            "o_hb_live_gaps_over_2s": sum(1 for x in live if x > 2.0)}
+
+
 def parse_ocs(lines):
     hb_t, ros_t, runstarts, stale_t, hb_seq = [], [], [], [], []
     c = defaultdict(int)
@@ -302,15 +324,7 @@ def parse_ocs(lines):
         "o_last_t": max(hb_t + ros_t) if (hb_t or ros_t) else None,
     }
     out.update(gap_stats(hb_t, "o_hb"))
-    # same gaps, minus those where the OCS logged "STALE telemetry ... heartbeat suppressed" (no UAV data to report)
-    # and those across an OCS restart (heartbeat seq goes back down)
-    hs, ss = sorted(zip(hb_t, hb_seq)), sorted(stale_t)
-    live = sorted(b - a for (a, sa), (b, sb) in zip(hs, hs[1:])
-                  if b - a <= RUN_SPLIT_S and sb > sa and bisect.bisect_right(ss, a) == bisect.bisect_left(ss, b))
-    if live:
-        out["o_hb_live_gap_p95_s"] = round(pct(live, 95), 3)
-        out["o_hb_live_gap_max_s"] = round(live[-1], 3)
-        out["o_hb_live_gaps_over_2s"] = sum(1 for x in live if x > 2.0)
+    out.update(live_gap_stats(hb_t, hb_seq, stale_t, ros_t))
     out.update(gap_stats(ros_t, "o_status_in"))
     out["_hb_t"] = hb_t
     out["_runstarts"] = runstarts
@@ -1220,8 +1234,8 @@ def chart_phase3(out_dir, sessions, rtt):
 
     # 2. longest heartbeat gap per session (log)
     ax = axes[0, 1]
-    v = V("o_hb_gap_max_s")
-    p95 = V("o_hb_gap_p95_s")
+    v = V("o_hb_live_gap_max_s")       # gaps that count against the OCS (see live_gap_stats)
+    p95 = V("o_hb_live_gap_p95_s")
     ax.bar(xs, [0 if math.isnan(x) else x for x in v], 0.7, color=SERIES[1], label="Longest gap")
     ax.scatter(xs, p95, s=14, color=INK, zorder=3, label="95th percentile gap")
     ax.axhline(0.5, color=INK, linewidth=1, linestyle="--", label="Heartbeat period 0.5 s")
@@ -1230,7 +1244,7 @@ def chart_phase3(out_dir, sessions, rtt):
     ax.set_ylim(top=vmax * 30)                     # headroom on the log axis for the legend
     ax.legend(loc="upper right", ncol=3, fontsize=7.5)
     session_axis(ax)
-    _style(ax, "Heartbeat gaps (OCS restarts > 300 s excluded)", "seconds (log scale)")
+    _style(ax, "Heartbeat gaps (stale, OCS restarts and no UAV input excluded)", "seconds (log scale)")
 
     # 3. pooled interval histogram
     ax = axes[0, 2]
@@ -1303,7 +1317,7 @@ def chart_phase3(out_dir, sessions, rtt):
                  ha="left", fontsize=15, fontweight="semibold", color=INK)
     fig.text(0.01, 0.005,
              "One bar per ground-GUI session with the OCS running and the drone not flying (session start, UTC). "
-             "Heartbeat gaps split at OCS restarts (> 300 s silence).\n"
+             "Heartbeat gaps exclude stale-suppressed periods, OCS restarts and periods with no UAV input.\n"
              "Round trips compare OCS timestamps with QGC tlog arrival times; long ones include waiting for the "
              "drone's mission script to start, not only transit time.",
              fontsize=8, color=INK2, va="bottom", ha="left")
@@ -2103,9 +2117,10 @@ def main():
             ("Heartbeat rate Hz (median of sessions)", r(statistics.median([s["o_hb_rate_hz"] for s in hb]), 3) if hb else None),
             ("Heartbeat gap p95 / max (s)", f"{agg(rows, 'o_hb_gap_p95_s', max)} / {agg(rows, 'o_hb_gap_max_s', max)}"),
             ("Heartbeat gaps > 2 s", agg(rows, "o_hb_gaps_over_2s")),
-            ("Heartbeat gap p95 / max, excluding stale-suppressed periods and OCS restarts (s)",
+            ("Heartbeat gap p95 / max, excluding stale-suppressed periods, OCS restarts and no UAV input (s)",
              f"{agg(rows, 'o_hb_live_gap_p95_s', max)} / {agg(rows, 'o_hb_live_gap_max_s', max)}"),
-            ("Heartbeat gaps > 2 s, excluding stale-suppressed periods and OCS restarts", agg(rows, "o_hb_live_gaps_over_2s")),
+            ("Heartbeat gaps > 2 s, excluding stale-suppressed periods, OCS restarts and no UAV input",
+             agg(rows, "o_hb_live_gaps_over_2s")),
             ("Heartbeats suppressed as stale", agg(rows, "o_stale_suppressed")),
             ("Heartbeats with NaN fields", agg(rows, "o_heartbeats_nan")),
             ("MQTT (re)connects", agg(rows, "o_mqtt_connects")),
