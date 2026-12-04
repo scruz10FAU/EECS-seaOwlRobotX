@@ -319,7 +319,7 @@ def paired(label, ulg, tlog, flights_by_tlog):
         raw.append(r_)
         pts.append({"arrival_utc": AC.utc(arr), "time_boot_s": round(tb, 3),
                     "onboard_sample_offset_ms": round((g_t[j] - tb) * 1000, 1), "horiz_diff_m": round(h, 4),
-                    "_raw": r_})
+                    "_raw": r_, "_arr": arr, "_tb": tb})
     off_h = round(statistics.median(raw) / 3600.0) if utc_off is not None and raw else None
     lat = np.array([p["_raw"] - off_h * 3600 for p in pts]) if off_h is not None else np.array([])
     for p, v in zip(pts, lat):
@@ -335,8 +335,140 @@ def paired(label, ulg, tlog, flights_by_tlog):
         "negative_latencies": int((lat < 0).sum()), "whole_hour_offset_removed_h": off_h,
         "horiz_median_m": med(hd), "horiz_p95_m": pct(hd, 95),
         "onboard_sample_offset_max_ms": max(abs(p["onboard_sample_offset_ms"]) for p in pts) if pts else None,
+        "_arr": np.array(sorted(x[0] for x in recv)), "_w0": fl["_w0"], "_w1": fl["_w1"],
     }
     return res, pts
+
+
+def spearman(a, b):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    ok = ~(np.isnan(a) | np.isnan(b))
+    if ok.sum() < 3 or np.std(a[ok]) == 0 or np.std(b[ok]) == 0:
+        return float("nan"), int(ok.sum())
+    ra, rb = pd.Series(a[ok]).rank().to_numpy(), pd.Series(b[ok]).rank().to_numpy()
+    return float(np.corrcoef(ra, rb)[0, 1]), int(ok.sum())
+
+
+def operational_series(label, ulg, res, pts):
+    """Supporting measurements for one paired flight (not primary metrics): uplink RSSI and distance from the
+    take-off point, placed on the same ground timeline as the received position messages."""
+    rows = AC.read_ulog(ulg, {"radio_status", "vehicle_local_position", "home_position"})
+    rad = np.array(sorted((d["timestamp"] / 1e6, -float(d["remote_rssi"]), d["rssi"] / 2.55)
+                          for d in rows.get("radio_status", [])) or np.empty((0, 3)))
+    lp = np.array(sorted((d["timestamp"] / 1e6, d["x"], d["y"], d["z"])
+                         for d in rows.get("vehicle_local_position", [])) or np.empty((0, 4)))
+    hp = sorted((d["timestamp"] / 1e6, d["x"], d["y"], d["z"]) for d in rows.get("home_position", []))
+    pts = sorted(pts, key=lambda p: p["_tb"])
+    tb0 = pts[0]["_tb"]
+    home = ([h for h in hp if h[0] <= tb0] or hp[:1] or [None])[-1]      # home in effect at window start
+    w0, f_cfg = res["_w0"], res["configured_hz"]
+    shift = med([p["_arr"] - p["_tb"] for p in pts])   # onboard boot time -> ground timeline (median arrival - send)
+
+    def nearest(arr, t, tol):
+        if not len(arr):
+            return None
+        i = int(np.clip(np.searchsorted(arr[:, 0], t), 1, len(arr) - 1))
+        j = i if abs(arr[i, 0] - t) < abs(arr[i - 1, 0] - t) else i - 1
+        return arr[j] if abs(arr[j, 0] - t) <= tol else None
+
+    def dists(r):
+        if r is None or home is None:
+            return float("nan"), float("nan")
+        dx, dy, dz = r[1] - home[1], r[2] - home[2], r[3] - home[3]
+        return math.hypot(dx, dy), math.sqrt(dx * dx + dy * dy + dz * dz)
+
+    per = []
+    for p in pts:
+        rr, ll = nearest(rad, p["_tb"], 1.0), nearest(lp, p["_tb"], 0.5)
+        dh, d3 = dists(ll)
+        per.append({"t_s": p["_arr"] - w0, "arrival_utc": p["arrival_utc"], "time_boot_s": p["time_boot_s"],
+                    "est_latency_s": p.get("est_latency_s", float("nan")),
+                    "uplink_rssi_dbm": rr[1] if rr is not None else float("nan"),
+                    "uplink_lq_pct": rr[2] if rr is not None else float("nan"),
+                    "dist_horiz_m": dh, "dist_3d_m": d3})
+    arr = res["_arr"]
+    iv = np.diff(arr)
+    gaps = [(a - w0, b - w0) for a, b, v in zip(arr[:-1], arr[1:], iv) if v > 2.0 / f_cfg]
+    span = (tb0 - 1.0, pts[-1]["_tb"] + 1.0)
+    rad_w = rad[(rad[:, 0] >= span[0]) & (rad[:, 0] <= span[1])] if len(rad) else rad
+    lp_w = lp[(lp[:, 0] >= span[0]) & (lp[:, 0] <= span[1])] if len(lp) else lp
+    rad_t = rad_w[:, 0] + shift - w0 if len(rad_w) else np.array([])
+    lp_t = lp_w[:, 0] + shift - w0 if len(lp_w) else np.array([])
+    lp_dh = np.array([dists(r)[0] for r in lp_w])
+    in_gap = lambda t: np.array([any(a <= x <= b for a, b in gaps) for x in t], bool)  # noqa: E731
+    g_r, g_d = in_gap(rad_t), in_gap(lp_t)
+    lat = np.array([x["est_latency_s"] for x in per])
+    hi = lat >= pct(lat, 95) if len(lat) else np.array([], bool)
+    rs_r, rs_n = spearman(lat, [x["uplink_rssi_dbm"] for x in per])
+    rd_r, rd_n = spearman(lat, [x["dist_horiz_m"] for x in per])
+    summ = {
+        "flight": label, "messages": len(per), "configured_hz": f_cfg,
+        "interruptions_gt_2_periods": len(gaps), "longest_gap_s": float(iv.max()) if len(iv) else float("nan"),
+        "uplink_rssi_min_dbm": float(rad_w[:, 1].min()) if len(rad_w) else float("nan"),
+        "uplink_rssi_median_dbm": med(rad_w[:, 1]) if len(rad_w) else float("nan"),
+        "uplink_rssi_max_dbm": float(rad_w[:, 1].max()) if len(rad_w) else float("nan"),
+        "uplink_lq_median_pct": med(rad_w[:, 2]) if len(rad_w) else float("nan"),
+        "dist_horiz_median_m": med(lp_dh), "dist_horiz_max_m": float(lp_dh.max()) if len(lp_dh) else float("nan"),
+        "dist_3d_minus_horiz_max_m": max((x["dist_3d_m"] - x["dist_horiz_m"] for x in per
+                                          if not math.isnan(x["dist_3d_m"])), default=float("nan")),
+        "spearman_latency_vs_rssi": rs_r, "spearman_latency_vs_rssi_n": rs_n,
+        "spearman_latency_vs_distance": rd_r, "spearman_latency_vs_distance_n": rd_n,
+        "rssi_median_top5pct_latency_dbm": med(np.array([x["uplink_rssi_dbm"] for x in per])[hi]) if hi.any() else float("nan"),
+        "dist_median_top5pct_latency_m": med(np.array([x["dist_horiz_m"] for x in per])[hi]) if hi.any() else float("nan"),
+        "rssi_median_during_gaps_dbm": med(rad_w[g_r, 1]) if g_r.any() else float("nan"),
+        "dist_median_during_gaps_m": med(lp_dh[g_d]) if g_d.any() else float("nan"),
+        "home_reference": "PX4 home_position in effect at window start (take-off point)" if home else "none",
+    }
+    series = {"per": per, "gaps": gaps, "rad_t": rad_t, "rssi": rad_w[:, 1] if len(rad_w) else np.array([]),
+              "iat_t": arr[1:] - w0, "iv": iv, "f_cfg": f_cfg, "label": label}
+    return summ, series
+
+
+def fig_operational(s, summ, out):
+    fig, ax = plt.subplots(2, 2, figsize=(11, 7.4))
+    per = s["per"]
+    t = np.array([x["t_s"] for x in per])
+    lat = np.array([x["est_latency_s"] for x in per])
+    dh = np.array([x["dist_horiz_m"] for x in per])
+
+    def shade(a):
+        for g0, g1 in s["gaps"]:
+            a.axvspan(g0, g1, color="#b9b8b4", alpha=0.45, linewidth=0)
+
+    a = ax[0, 0]
+    shade(a)
+    a.plot(t, lat, marker="o", markersize=2.5, linestyle="none", color=C_ORIG)
+    a.axhline(med(lat), color=INK, linewidth=1, linestyle="--")
+    EB.style(a, f"Estimated one-way latency (median {med(lat):.2f} s)", "latency (s)", "time since window start (s)")
+    a = ax[0, 1]
+    shade(a)
+    a.plot(s["rad_t"], s["rssi"], color=C_ORIG, linewidth=1.2)
+    EB.style(a, "Uplink RSSI at the UAV receiver (ground → UAV)", "RSSI (dBm)", "time since window start (s)")
+    a = ax[1, 0]
+    a.plot(dh, lat, marker="o", markersize=2.5, linestyle="none", color=C_ORIG)
+    r = summ["spearman_latency_vs_distance"]
+    a.text(0.98, 0.96, f"Spearman ρ = {r:.2f} (n = {summ['spearman_latency_vs_distance_n']})"
+           if not math.isnan(r) else "ρ: N/A", transform=a.transAxes, ha="right", va="top", fontsize=8.5, color=INK2)
+    EB.style(a, "Estimated latency vs distance from take-off point", "latency (s)", "horizontal distance (m)",
+             grid="both")
+    a = ax[1, 1]
+    shade(a)
+    a.plot(s["iat_t"], s["iv"], marker="o", markersize=2.5, linestyle="none", color=C_ORIG)
+    a.axhline(1 / s["f_cfg"], color=INK, linewidth=1, linestyle="--")
+    a.set_ylim(0, max(s["iv"].max() * 1.15, 2.2 / s["f_cfg"]))
+    EB.style(a, f"Position-message inter-arrival (configured {s['f_cfg']:g} Hz)", "inter-arrival (s)",
+             "time since window start (s)")
+    fig.suptitle(f"Supporting operational measurements: {s['label']} flight", x=0.01, ha="left", fontsize=12,
+                 fontweight="semibold")
+    fig.text(0.01, -0.035,
+             "Latency is estimated (QGC laptop clock vs onboard GPS time). RSSI is the uplink (ground → UAV) signal "
+             "reported by the UAV's ExpressLRS receiver; downlink RSSI, the direction position\ntelemetry travels, "
+             "was not logged. Distance is horizontal from the PX4 home (take-off) point; the ground-station position "
+             "was not logged. Grey bands = inter-arrival > 2 configured periods\n"
+             f"({len(s['gaps'])} in this flight). Dashed lines = median latency / configured send period. "
+             "Co-occurrence does not establish cause.", fontsize=7.5, color=INK2)
+    fig.tight_layout()
+    save(fig, out / f"fig6_operational_{s['label'].split()[0]}.png")
 
 
 # ════════════════════════════════════════════════════════════ figures
@@ -466,7 +598,7 @@ def main():
     pd.DataFrame(cf).to_csv(out / "supplemental" / "competition_corrupted_frames.csv", index=False,
                             float_format="%.3f")
 
-    pres = []
+    pres, ops = [], []
     for label, ulg, tl in PAIRS + [CROSSCHECK]:
         print(f"[paired] {label}")
         res, pts = paired(label, ulg, tl, by_tlog)
@@ -474,9 +606,17 @@ def main():
             print(f"  no airborne flight in {tl.name} overlaps {ulg.name}")
             continue
         pres.append(res)
-        pd.DataFrame([{k: v for k, v in p.items() if not k.startswith("_")} for p in pts]).to_csv(
+        pd.DataFrame([pub(p) for p in pts]).to_csv(
             out / "supplemental" / f"paired_{label.split()[0]}_{tl.stem.replace(' ', '_')}.csv", index=False)
-    pd.DataFrame(pres).to_csv(out / "supplemental" / "paired_summary.csv", index=False, float_format="%.4f")
+        if (label, ulg, tl) in PAIRS:
+            summ, ser = operational_series(label, ulg, res, pts)
+            ops.append((summ, ser))
+            pd.DataFrame(ser["per"]).to_csv(out / "supplemental" / f"operational_{label.split()[0]}.csv",
+                                            index=False, float_format="%.4f")
+    pd.DataFrame([pub(p) for p in pres]).to_csv(out / "supplemental" / "paired_summary.csv", index=False,
+                                                float_format="%.4f")
+    pd.DataFrame([s for s, _ in ops]).to_csv(out / "supplemental" / "operational_coincidence.csv", index=False,
+                                             float_format="%.4f")
 
     # ---- figures
     fig_stage_mdr(agg, out)
@@ -491,12 +631,14 @@ def main():
     if worst not in (dev, rep_c):
         fig_interarrival([worst], out, "fig5_flight_interarrival_longest_gap.png",
                          "Position-message inter-arrival times, flight with the longest gap")
+    for summ, ser in ops:
+        fig_operational(ser, summ, out)
 
-    write_results(out, rows, agg, flights, fagg, pres, cf)
+    write_results(out, rows, agg, flights, fagg, pres, cf, [s for s, _ in ops])
     print(f"\nWrote {out}")
 
 
-def write_results(out, rows, agg, flights, fagg, pres, cf):
+def write_results(out, rows, agg, flights, fagg, pres, cf, ops):
     t1 = md_table(
         ["Metric"] + [a["group"] for a in agg],
         [("Number of tests", *[a["tests"] for a in agg]),
@@ -565,6 +707,23 @@ def write_results(out, rows, agg, flights, fagg, pres, cf):
                    [(c["flight"], c["router_frames_good"], c["router_frames_bad"], fmt(c["bad_per_100_good"], ".1f"))
                     for c in cf])
     xchk = [p for p in pres if "router" in p["flight"]]
+    opt = md_table(
+        ["Measurement"] + [o["flight"] for o in ops],
+        [("Messages with estimated latency", *[o["messages"] for o in ops]),
+         ("Interruptions (inter-arrival > 2 configured periods)", *[o["interruptions_gt_2_periods"] for o in ops]),
+         ("Uplink RSSI min / median / max (dBm)", *[f"{fmt(o['uplink_rssi_min_dbm'], '.0f')} / "
+                                                     f"{fmt(o['uplink_rssi_median_dbm'], '.0f')} / "
+                                                     f"{fmt(o['uplink_rssi_max_dbm'], '.0f')}" for o in ops]),
+         ("Uplink link quality, median (%)", *[fmt(o["uplink_lq_median_pct"], ".0f") for o in ops]),
+         ("Horizontal distance from take-off point, median / max (m)",
+          *[f"{fmt(o['dist_horiz_median_m'], '.1f')} / {fmt(o['dist_horiz_max_m'], '.1f')}" for o in ops]),
+         ("Spearman ρ, estimated latency vs uplink RSSI", *[fmt(o["spearman_latency_vs_rssi"]) for o in ops]),
+         ("Spearman ρ, estimated latency vs distance", *[fmt(o["spearman_latency_vs_distance"]) for o in ops]),
+         ("Median uplink RSSI, slowest 5 % of messages (dBm)",
+          *[fmt(o["rssi_median_top5pct_latency_dbm"], ".0f") for o in ops]),
+         ("Median distance, slowest 5 % of messages (m)", *[fmt(o["dist_median_top5pct_latency_m"], ".1f") for o in ops]),
+         ("Median uplink RSSI during interruptions (dBm)", *[fmt(o["rssi_median_during_gaps_dbm"], ".0f") for o in ops]),
+         ("Median distance during interruptions (m)", *[fmt(o["dist_median_during_gaps_m"], ".1f") for o in ops])])
 
     text = f"""# Revised results: UAV-to-ground ROS2-MAVLink communication over ExpressLRS
 
@@ -628,6 +787,18 @@ Only the competition package has a per-frame router log; developmental flights h
 context, not a compared metric.
 
 {cft}
+## Supporting operational communication analysis
+
+Uplink RSSI and distance are **supporting measurements** used to interpret latency, update frequency and
+continuity on the two paired flights. They are not primary metrics, and this is not an RF propagation, range,
+antenna or link-budget analysis. Sources, direction and alignment: METHODOLOGY.md, Section E.
+
+{opt}
+N/A = not calculable (for example, no interruptions occurred). A correlation or co-occurrence here does not show
+that signal strength or distance caused a latency change or interruption; both also vary with flight phase,
+vehicle orientation and other traffic on the link. Uplink RSSI is not a measurement of the downlink that carries
+the position telemetry.
+
 ## Figures
 
 1. `fig1_stage_delivery_rate.png`: cumulative delivery rate at each bench pipeline stage, original vs updated bridge.
@@ -636,6 +807,8 @@ context, not a compared metric.
 4. `fig4_flight_interarrival_representative.png`: position-message inter-arrival times, representative
    developmental and competition flights.
 5. `fig5_flight_interarrival_longest_gap.png` (if present): the flight with the longest communication gap.
+6. `fig6_operational_<date>.png`: per paired flight, estimated latency over time, uplink RSSI over time, estimated
+   latency vs horizontal distance from the take-off point, and position inter-arrival over time (supporting).
 """
     (out / "RESULTS.md").write_text(text, encoding="utf-8")
     (out / "METHODOLOGY.md").write_text(methodology(rows, flights), encoding="utf-8")
@@ -741,7 +914,47 @@ never across flights. No gaps inside a window were excluded.
   discrepancy includes vehicle motion over that interval; it is agreement between the onboard estimate and the
   received data, not absolute GPS accuracy.
 
-## D. Limitations
+## D. Supporting operational measurements (paired flights only)
+
+These measurements aid interpretation of latency, update frequency and continuity. They are not additional
+performance metrics, and no RF propagation, range, antenna or link-budget analysis is made.
+
+**RSSI: source, units, direction.** Onboard PX4 topic `radio_status` in each ULog (logged at the receiver's report
+rate), populated from MAVLink RADIO_STATUS generated by the UAV's ExpressLRS receiver in MAVLink mode. Field
+mapping, following the ExpressLRS convention and consistent with the recorded ranges: `remote_rssi` = uplink RSSI
+as a positive magnitude (48–85 in these logs), reported here as −value dBm; `rssi` = uplink link quality × 2.55
+(147–254, i.e. 58–100 %); `remote_noise` is 0 throughout. This mapping was inferred from the value ranges and the
+firmware convention, not verified against the source of the exact firmware build flown. **Direction: uplink**
+(ground transmitter → UAV receiver), measured at the UAV. Position telemetry travels on the **downlink** (UAV →
+ground); downlink RSSI was not logged (the ground tlogs contain no RADIO_STATUS), so the RSSI shown describes the
+reverse direction of the same radio link.
+
+**Distance.** The ground-station position was not logged. Distance is the **horizontal** distance between the
+vehicle's onboard local position (`vehicle_local_position` x, y) and the PX4 home position in effect at the start of
+the airborne window (the take-off point), used as a proxy for UAV-to-ground-station distance. The position of the
+ground station relative to the take-off point was not recorded, so the true station distance may differ from this
+proxy by up to that separation. The largest difference between 3-D and horizontal distance at a message is reported in
+`supplemental/operational_coincidence.csv`.
+
+**Timestamp alignment.** Each received message is matched to RSSI and position by its `time_boot_ms` (onboard boot
+clock; nearest RSSI sample within 1 s, nearest position within 0.5 s). Estimated latency is as in Section C.
+Inter-arrival intervals use ground (QGC) reception times only. For plotting, continuous onboard series (RSSI) are
+placed on the ground timeline by adding the flight's median (arrival − send) time; this shifts them by at most the
+latency spread (under 1 s).
+
+**Coincidence analysis.** An interruption is an inter-arrival interval longer than two configured send periods.
+Reported: Spearman rank correlation of estimated latency with uplink RSSI and with distance (rank-based, so no
+linear relation is assumed); median RSSI and distance among the slowest 5 % of messages and during interruptions,
+compared with the whole window. These describe co-occurrence only; signal strength and distance both vary with
+flight phase, attitude and link traffic, so no causal conclusion is drawn.
+
+**Reuse of earlier figures.** The per-flight figures in `report_v8` (`f3_latency`, `f6_radio_signal`,
+`f7_latency_vs_distance`, `f9_update_intervals`) use the same latency calculation, but cover the whole armed period
+rather than the airborne window, plot link quality and RSSI on one "raw units" axis, use a Pearson correlation, and
+show intervals as histograms rather than over time. They are therefore not reused; `fig6_operational_<date>.png`
+replaces them for this report. The earlier figures are unchanged.
+
+## E. Limitations
 
 - Bench latency is not directly measurable with the recorded clocks; only delivery, integrity, update frequency and
   continuity are clock-independent on the bench.
