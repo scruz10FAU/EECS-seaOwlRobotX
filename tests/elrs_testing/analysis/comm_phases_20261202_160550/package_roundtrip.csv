@@ -1,7 +1,0 @@
-run,kind,id,sent_utc,targets,latency_s
-flight_2026-11-11_run2,RoboCommand run_start -> forwarded to vehicles,1,2026-11-11 01:49:31Z,"USV1,UAV1",0.001
-flight_2026-11-11_run2,RunStart OCS -> UAV -> ACK at ground,2,2026-11-11 01:49:31Z,UAV1,0.623
-flight_2026-11-13_runs2-3-4,RoboCommand run_start -> forwarded to vehicles,1,2026-11-13 03:18:33Z,"USV1,UAV1",0.001
-flight_2026-11-13_runs2-3-4,RoboCommand run_start -> forwarded to vehicles,313,2026-11-13 03:33:09Z,"USV1,UAV1",0.0012
-flight_2026-11-13_runs2-3-4,RunStart OCS -> UAV -> ACK at ground,2,2026-11-13 03:18:33Z,UAV1,1.142
-flight_2026-11-13_runs2-3-4,RunStart OCS -> UAV -> ACK at ground,3,2026-11-13 03:33:09Z,UAV1,0.346
