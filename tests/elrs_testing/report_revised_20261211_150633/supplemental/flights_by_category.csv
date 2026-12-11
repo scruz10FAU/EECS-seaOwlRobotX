@@ -1,0 +1,4 @@
+category,flights,airborne_s,unique_received,configured_rates_hz,effective_hz,normalized_pct,interarrival_median_s,interarrival_p95_s,longest_gap_s
+Developmental (1 Hz),10,563.1970,560,1,0.9943,99.4323,0.9990,1.0720,2.2230
+Developmental (5 Hz),1,147.3930,737,5,5.0002,100.0047,0.2120,0.2975,0.3810
+Competition,3,152.3170,114,1,0.7484,74.8439,1.0180,2.6475,20.4860

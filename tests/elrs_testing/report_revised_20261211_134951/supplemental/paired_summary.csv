@@ -1,0 +1,4 @@
+flight,tlog,ulog,window_start_utc,observation_s,configured_hz,received_unique,expected_sends_est,mdr_est_pct,matched,latency_median_s,latency_p95_s,latency_min_s,negative_latencies,whole_hour_offset_removed_h,horiz_median_m,horiz_p95_m,onboard_sample_offset_max_ms
+2026-10-28 developmental,2026-10-28 15-07-59.tlog,log_115_2026-10-28-15-02-30.ulg,2026-10-28 19:00:03Z,147.3930,5.0000,737,737,100.0000,737,0.1595,0.2367,0.1015,0,-5,0.0332,0.1017,121.7000
+2026-11-11 competition,2026-11-11 11-07-41.tlog,log_152_2026-11-11-09-51-15.ulg,2026-11-11 01:49:40Z,95.5680,1.0000,93,95,97.8947,93,0.4588,0.7670,0.2248,0,-5,0.0394,0.1256,95.0000
+2026-11-11 competition (router arrival),uav1_20261111_from_router_csv.tlog,log_152_2026-11-11-09-51-15.ulg,2026-11-11 01:49:40Z,95.5679,1.0000,93,95,97.8947,93,0.4594,0.7677,0.2255,0,-5,0.0394,0.1256,95.0000

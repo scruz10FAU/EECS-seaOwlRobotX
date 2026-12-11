@@ -1,0 +1,2 @@
+detections,copies_sent,publish_start_utc,publish_end_utc,colors,router_frames_total,router_frames_in_window,router_frames_per_s_in_window,router_memory_vect,router_failed_sends,decoder_rows,mdr_pct
+4,8,2026-10-29 21:39:56Z,2026-10-29 21:42:50Z,"3 blue, 1 off",61024,3543,16.9726,0,0,0,0.0000
